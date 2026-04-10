@@ -1,0 +1,160 @@
+# ============================================================================
+# Stage 1: CUT Domain Pretraining for Microsurgical Appearance Transfer
+# ============================================================================
+# This config drives MACS domain adaptation using CUT with DINO encoder.
+# Domain A (source): ~50 synthetic composite clips -> heavily augmented
+# Domain B (target): ~80k MACS Type-Y OR frames (pHash dedup, 8 threshold)
+
+# ============================================================================
+# DATASET & PATHS
+# ============================================================================
+dataset:
+  domain_a_dir: './data/synthetic_composites'  # Your X images (001.png pattern)
+  domain_b_dir: './data/macs_type_y_raw'       # Raw MACS frames (will be filtered/dedup'd)
+  domain_b_processed: './data/macs_type_y_processed'  # Output after dedup
+  
+  # Dataset characteristics
+  domain_a_size: 50     # Approximate number of synthetic clips
+  domain_b_target_size: null  # Will use all deduplicated frames (typically ~16-20k after dedup)
+  image_size: 512       # All input images resized to this
+  
+  # pHash deduplication
+  phash_threshold: 8    # Hammming distance; 8 works well for surgical frames
+  
+# ============================================================================
+# AUGMENTATION
+# ============================================================================
+augmentation:
+  # Domain A (synthetic): Aggressive spatial + color jitter (clip needs robustness)
+  domain_a:
+    random_flip: true
+    random_rotate: 15  # ±15 degrees
+    random_translate: 0.1  # 10% of image
+    random_scale: [0.8, 1.2]  # 80%-120%
+    color_jitter: 0.4  # (brightness, contrast, saturation, hue)
+    gaussian_blur: 0.3  # Probability
+    elastic_deform: true
+    elastic_alpha: 30
+    elastic_sigma: 3.0
+    augmentation_multiplier: 8  # On-the-fly multiplicative augmentation for domain A
+  
+  # Domain B (real OR): Light geometric augmentation only
+  domain_b:
+    random_flip: true
+    random_rotate: 5  # ±5 degrees (conservative)
+    random_translate: 0.05  # 5% of image
+    random_scale: [0.95, 1.05]  # 95%-105%
+    color_jitter: 0.0  # NO color jitter on target domain
+    gaussian_blur: 0.0
+    elastic_deform: false
+    augmentation_multiplier: 1
+
+# ============================================================================
+# MODEL Architecture
+# ============================================================================
+model:
+  # CUT backbone: GastroNet-5M DINO (surgical domain pretrained)
+  encoder_type: 'dino_vits8'  # 'dino_vits8' or 'dino_vitb8' (tradeoff latency/capacity)
+  encoder_pretrained: true
+  encoder_frozen_blocks: -1  # Negative = unfreeze all; try 0, 1, 2 if VRAM-constrained
+  encoder_output_dim: 384  # dino_vits8 output dim
+  
+  # Decoder (lightweight synthesis head)
+  decoder: 'adaptive_instance_norm'  # or 'simple_upsample'
+  bottleneck_dim: 256
+  n_downsample: 2  # Number of downsampling blocks in decoder
+  
+  # PatchNCE
+  use_ema: true
+  ema_momentum: 0.99
+  n_clusters: 256  # Number of prototype patches
+  patch_size: 5  # Spatial patch size for contrastive matching
+  
+# ============================================================================
+# TRAINING HYPERPARAMETERS
+# ============================================================================
+training:
+  # Optimizer & LR
+  optimizer: 'adam'
+  lr_g: 2e-4  # Generator (encoder-decoder)
+  lr_d: 1e-4  # Not used in CUT, but placeholder for consistency
+  weight_decay: 1e-5
+  
+  # Scheduling
+  lr_scheduler: 'cosine'  # 'cosine', 'polynomial', 'step'
+  warmup_epochs: 5
+  total_epochs: 100  # Can adjust based on convergence
+  
+  # Losses
+  lambda_cut: 1.0  # CUT/PatchNCE weight
+  lambda_cycle: 0.0  # CUT doesn't use cycle; explicit 0 here
+  lambda_identity: 0.5  # Identity preservation loss weight
+  temperature: 0.07  # Contrastive temperature
+  
+  # Batch & accumulation
+  batch_size: 8  # Can reduce to 4 if VRAM constrained (3090 handle 8 well)
+  gradient_accumulation_steps: 1
+  mixed_precision: true  # fp16 training (saves VRAM)
+  
+  # Stopping criterion: FID-based
+  fid_eval_epoch: 5  # Evaluate FID every N epochs
+  fid_num_samples: 2000  # Number of real samples for FID
+  fid_threshold: 50.0  # If FID > this, model may be collapsing
+  patience_epochs: 15  # Early stopping if no FID improvement for N epochs
+  
+# ============================================================================
+# DATA LOADING
+# ============================================================================
+dataloader:
+  num_workers: 8
+  prefetch_factor: 2
+  persistent_workers: true
+  pin_memory: true
+  
+# ============================================================================
+# CHECKPOINTING & LOGGING
+# ============================================================================
+checkpoint:
+  save_dir: './checkpoints/stage1'
+  save_freq: 5  # Save every N epochs
+  keep_last_n: 3  # Keep only last 3 checkpoints
+  
+logging:
+  log_dir: './logs/stage1'
+  log_freq: 100  # Log metrics every N batches
+  tensorboard: true
+  wandb: true
+  wandb_project: 'Clips-CUT-1'
+  wandb_entity: 'respinosa'
+  
+# ============================================================================
+# DEVICE & PRECISION
+# ============================================================================
+device:
+  device_id: 0  # GPU device index (0 for first GPU)
+  num_gpus: 1
+  sync_batchnorm: false  # True only if multi-GPU
+  
+# ============================================================================
+# REPRODUCIBILITY
+# ============================================================================
+reproducibility:
+  seed: 42
+  deterministic: true
+
+# ============================================================================
+# MONITORING & DIAGNOSTICS
+# ============================================================================
+diagnostics:
+  # Visual monitoring
+  save_samples_freq: 50  # Save sample translations every N batches
+  num_sample_visualizations: 4  # Number of pairs to visualize
+  
+  # Gradient monitoring
+  log_gradients: true
+  gradient_clip: 1.0  # Clip gradient norm to this
+  
+  # Red flag detection
+  warn_mode_collapse_threshold: 0.1  # If contrastive loss variance < this
+  warn_clip_disappearance: true  # Detect if clip region becomes zero
+  warn_color_shift: true  # Detect unrealistic color drifts
